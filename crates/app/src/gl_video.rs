@@ -422,6 +422,51 @@ impl RenderSize {
     }
 }
 
+/// Last known video surface dimensions and display scale, tracked by
+/// `spawn_geometry_driver` to detect resizes and cross-display moves.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SurfaceGeometry {
+    point_width: f64,
+    point_height: f64,
+    backing_scale: f64,
+    pixel_size: (i32, i32),
+}
+
+/// Keeps a valid positive backing scale when `NSWindow::backingScaleFactor`
+/// transiently reports zero or non-finite values while off-screen.
+fn resolve_backing_scale(reported: f64, fallback: f64) -> f64 {
+    if reported.is_finite() && reported > 0.0 {
+        reported
+    } else if fallback.is_finite() && fallback > 0.0 {
+        fallback
+    } else {
+        1.0
+    }
+}
+
+/// Converts view bounds (in AppKit points) to OpenGL drawable pixels for the
+/// window's current backing scale, clamping non-positive or non-finite inputs.
+fn backing_pixel_size(bounds_width: f64, bounds_height: f64, backing_scale: f64) -> (i32, i32) {
+    let scale = resolve_backing_scale(backing_scale, 1.0);
+    let to_px = |pts: f64| -> i32 {
+        if !pts.is_finite() || pts <= 0.0 {
+            return 1;
+        }
+        (pts * scale).round().clamp(1.0, f64::from(i32::MAX)) as i32
+    };
+    (to_px(bounds_width), to_px(bounds_height))
+}
+
+/// `JellybeamVideoView` subclasses `NSView` rather than `NSOpenGLView`, so
+/// `NSOpenGLContext::update` must run whenever either point bounds or display
+/// backing scale/pixel dimensions change (such as moving between 2x and 1x displays).
+fn surface_needs_update(prev: SurfaceGeometry, next: SurfaceGeometry) -> bool {
+    (next.point_width - prev.point_width).abs() > 0.5
+        || (next.point_height - prev.point_height).abs() > 0.5
+        || (next.backing_scale - prev.backing_scale).abs() > 0.01
+        || next.pixel_size != prev.pixel_size
+}
+
 /// Target NSView frame for `mode`, in `content_bounds`-relative coordinates
 /// (AppKit: y=0 is the bottom). `FullscreenInWindow` fills the whole
 /// window (docs/UX-SPEC.md §3: sidebar auto-hides); `Miniplayer` is a small rect
@@ -725,7 +770,7 @@ impl VideoLayer {
             Some(native_view),
         );
 
-        let backing_scale = ns_window.backingScaleFactor();
+        let backing_scale = resolve_backing_scale(ns_window.backingScaleFactor(), 1.0);
 
         // B1: a second retain on `context` for the main-thread geometry
         // driver spawned below -- the render thread gets its own retain via
@@ -749,8 +794,18 @@ impl VideoLayer {
         // make the context current for `mpv_render_context_free`.
         let teardown_context = context.clone();
 
-        let initial_w = (frame.size.width * backing_scale).max(1.0) as i32;
-        let initial_h = (frame.size.height * backing_scale).max(1.0) as i32;
+        let initial_bounds = video_view.bounds();
+        let (initial_w, initial_h) = backing_pixel_size(
+            initial_bounds.size.width,
+            initial_bounds.size.height,
+            backing_scale,
+        );
+        let initial_surface = SurfaceGeometry {
+            point_width: initial_bounds.size.width,
+            point_height: initial_bounds.size.height,
+            backing_scale,
+            pixel_size: (initial_w, initial_h),
+        };
         let render_size = Arc::new(RenderSize::new(initial_w, initial_h));
 
         let handles = GlHandles {
@@ -808,7 +863,7 @@ impl VideoLayer {
                 context: context_for_driver,
                 native_view: native_view_owned,
                 content_view,
-                backing_scale,
+                initial_surface,
                 stop: stop_flag.clone(),
                 geometry: geometry.clone(),
                 render_size,
@@ -846,6 +901,9 @@ fn new_video_view(mtm: MainThreadMarker, frame: NSRect, request_edr: bool) -> Re
             msg_send![mtm.alloc::<JellybeamVideoView>(), initWithFrame: frame];
         typed.into_super()
     };
+    // Request the display's native backing scale so the GL surface matches
+    // `backingScaleFactor` on both 2x Retina and 1x displays.
+    view.setWantsBestResolutionOpenGLSurface(true);
     if request_edr && view_edr_supported() {
         // SAFETY: the selector exists (checked above) and takes one BOOL.
         unsafe {
@@ -1148,7 +1206,7 @@ struct GeometryDriver {
     // video-visibility CALayer mask -- see this module's doc comment.
     native_view: Retained<NSView>,
     content_view: Retained<NSView>,
-    backing_scale: f64,
+    initial_surface: SurfaceGeometry,
     stop: Arc<AtomicBool>,
     geometry: Arc<std::sync::Mutex<GeometryState>>,
     render_size: Arc<RenderSize>,
@@ -1165,7 +1223,7 @@ fn spawn_geometry_driver(driver: GeometryDriver, cx: &mut App) {
         context,
         native_view,
         content_view,
-        backing_scale,
+        initial_surface,
         stop,
         geometry,
         render_size,
@@ -1188,7 +1246,7 @@ fn spawn_geometry_driver(driver: GeometryDriver, cx: &mut App) {
         let mut current_mode = LayerMode::FullscreenInWindow;
         let mut anim_from = view.frame();
         let mut anim_started = std::time::Instant::now();
-        let mut last_size = view.bounds().size;
+        let mut last_surface = initial_surface;
         // The Miniplayer video-visibility mask (see this module's doc
         // comment). `mask_layer` is created lazily and reused every tick
         // (only its `.path` changes, tracking the animation/drag); `applied`
@@ -1260,6 +1318,9 @@ fn spawn_geometry_driver(driver: GeometryDriver, cx: &mut App) {
                 matches!(current_mode, LayerMode::Miniplayer(_)) && !g.hovering
             };
 
+            let backing_scale =
+                resolve_backing_scale(window.backingScaleFactor(), last_surface.backing_scale);
+
             // Miniplayer video-visibility mask -- see this module's doc
             // comment ("Miniplayer video visibility") for why this exists
             // and why it's hover-gated. `new_frame` is exactly the video
@@ -1281,6 +1342,9 @@ fn spawn_geometry_driver(driver: GeometryDriver, cx: &mut App) {
                     shape.setFillRule(unsafe { kCAFillRuleEvenOdd });
                     shape
                 });
+                if (shape.contentsScale() - backing_scale).abs() > 0.01 {
+                    shape.setContentsScale(backing_scale);
+                }
                 let path = CGMutablePath::new();
                 // SAFETY: `path` was just created and is uniquely owned
                 // here; a null transform pointer is CoreGraphics's
@@ -1374,28 +1438,25 @@ fn spawn_geometry_driver(driver: GeometryDriver, cx: &mut App) {
             }
 
             let bounds = view.bounds();
-            let w = (bounds.size.width * backing_scale).max(1.0) as i32;
-            let h = (bounds.size.height * backing_scale).max(1.0) as i32;
-            render_size.store(w, h);
-
-            if (bounds.size.width - last_size.width).abs() > 0.5
-                || (bounds.size.height - last_size.height).abs() > 0.5
-            {
-                last_size = bounds.size;
-                // Tells the GL context its backing store changed size
-                // (frame changes now come from the geometry animation
-                // above, not AppKit's autoresizing mask -- see `embed`'s
-                // doc comment on why the mask was dropped). Called
-                // directly now -- no `dispatch_async_f` bounce needed --
-                // because this task genuinely runs on the main thread
-                // (`mtm` above proves it), unlike the old render-thread
-                // call site this replaces. Locked for the same reason
-                // `setFrame` above is: `update` re-validates the shared
-                // context against the (possibly just-resized) drawable, and
-                // must not race the render thread's use of that same
-                // context.
+            let pixel_size =
+                backing_pixel_size(bounds.size.width, bounds.size.height, backing_scale);
+            let current_surface = SurfaceGeometry {
+                point_width: bounds.size.width,
+                point_height: bounds.size.height,
+                backing_scale,
+                pixel_size,
+            };
+            if surface_needs_update(last_surface, current_surface) {
+                last_surface = current_surface;
+                // Re-validate the shared context against the resized or
+                // rescaled drawable before publishing the new pixel size, so
+                // the render thread never draws 2x pixels into a 1x surface
+                // (or vice versa) when moving between displays, and redraw
+                // paused frames immediately.
                 let _lock = CglLock::acquire(cgl_ctx);
                 context.update(mtm);
+                render_size.store(pixel_size.0, pixel_size.1);
+                edr.force_render.store(true, Ordering::Release);
             }
 
             let elapsed = tick_start.elapsed();
@@ -1434,4 +1495,58 @@ fn swap_in_edr_view(
     old.removeFromSuperview();
     tracing::info!("video view now requests EDR");
     fresh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backing_pixel_size_tracks_display_scale_changes() {
+        assert_eq!(backing_pixel_size(1920.0, 1080.0, 2.0), (3840, 2160));
+        assert_eq!(backing_pixel_size(1920.0, 1080.0, 1.0), (1920, 1080));
+        assert_eq!(backing_pixel_size(380.0, 213.75, 1.0), (380, 214));
+        assert_eq!(backing_pixel_size(380.0, 213.75, 2.0), (760, 428));
+        assert_eq!(backing_pixel_size(0.0, -5.0, 2.0), (1, 1));
+        assert_eq!(backing_pixel_size(f64::NAN, 800.0, 2.0), (1, 1600));
+    }
+
+    #[test]
+    fn resolve_backing_scale_falls_back_when_offscreen_zero() {
+        assert_eq!(resolve_backing_scale(1.0, 2.0), 1.0);
+        assert_eq!(resolve_backing_scale(2.0, 1.0), 2.0);
+        assert_eq!(resolve_backing_scale(0.0, 2.0), 2.0);
+        assert_eq!(resolve_backing_scale(-1.0, 1.0), 1.0);
+        assert_eq!(resolve_backing_scale(f64::NAN, 0.0), 1.0);
+    }
+
+    #[test]
+    fn surface_needs_update_on_scale_change_even_without_point_resize() {
+        let on_4k = SurfaceGeometry {
+            point_width: 1280.0,
+            point_height: 800.0,
+            backing_scale: 2.0,
+            pixel_size: (2560, 1600),
+        };
+        assert!(!surface_needs_update(on_4k, on_4k));
+
+        // Dragged from a 2x 4K monitor to a 1x 1080p TV at identical point bounds.
+        let on_tv = SurfaceGeometry {
+            point_width: 1280.0,
+            point_height: 800.0,
+            backing_scale: 1.0,
+            pixel_size: (1280, 800),
+        };
+        assert!(surface_needs_update(on_4k, on_tv));
+        assert!(surface_needs_update(on_tv, on_4k));
+
+        // Window resized on the same display.
+        let resized = SurfaceGeometry {
+            point_width: 1920.0,
+            point_height: 1080.0,
+            backing_scale: 1.0,
+            pixel_size: (1920, 1080),
+        };
+        assert!(surface_needs_update(on_tv, resized));
+    }
 }
